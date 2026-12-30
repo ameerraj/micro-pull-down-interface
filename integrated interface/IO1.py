@@ -44,6 +44,16 @@ TEMPERATURE_CALIBRATION = {
     105: {"gain": 84.33, "offset": 10.78}, # crucible thermocouple
 }
 
+# Default temperature alert limits (°C) per channel
+TEMP_ALERT_THRESHOLDS_C = {
+    101: 1200.0,
+    102: 1200.0,
+    103: 1200.0,
+    104: 1200.0,
+    105: 1500.0,  # crucible thermocouple
+}
+TEMP_ALERT_HYSTERESIS_C = 10.0  # Must drop this far below threshold to clear alert
+
 
 class UnifiedHardwareApp:
     def __init__(self, root):
@@ -132,6 +142,14 @@ class UnifiedHardwareApp:
         self.temp_channel_visible = {
             ch: tk.BooleanVar(value=True) for ch in CHANNELS
         }
+        
+        # Temperature Alert States & Editable GUI Variables
+        self.temp_alert_active = {ch: False for ch in CHANNELS}
+        self.temp_alert_vars = {
+            ch: tk.StringVar(value=str(TEMP_ALERT_THRESHOLDS_C[ch])) for ch in CHANNELS
+        }
+        self.temp_alert_entries = {}
+        
         self.start_time = None
 
         self.scan_ports()
@@ -349,10 +367,10 @@ class UnifiedHardwareApp:
         self.btn_daq_conn.pack(fill=tk.X, pady=5)
 
         self.lbl_daq_status = ttk.Label(daq_frame, text="Status: Disconnected")
-        self.lbl_daq_status.pack(pady=5)
+        self.lbl_daq_status.pack(pady=3)
 
-        self.lbl_daq_temps = ttk.Label(daq_frame, text="Temps: -- °C", font=("Arial", 11), wraplength=200)
-        self.lbl_daq_temps.pack(pady=(8, 5))
+        self.lbl_daq_temps = ttk.Label(daq_frame, text="Temps: -- °C", font=("Arial", 10), wraplength=240)
+        self.lbl_daq_temps.pack(pady=(4, 5))
 
         channel_filter = ttk.LabelFrame(daq_frame, text="Graph Channels", padding=5)
         channel_filter.pack(fill=tk.X, pady=(3, 5))
@@ -378,6 +396,21 @@ class UnifiedHardwareApp:
         ttk.Button(
             channel_buttons, text="Clear All", command=lambda: self._set_all_temp_channels(False)
         ).grid(row=0, column=1, sticky="ew", padx=(2, 0))
+
+        # --- TEMPERATURE ALERT THRESHOLDS ---
+        alert_frame = ttk.LabelFrame(daq_frame, text="Temp Alert Limits (°C)", padding=5)
+        alert_frame.pack(fill=tk.X, pady=(3, 0))
+
+        for col in range(3):
+            alert_frame.columnconfigure(col, weight=1)
+
+        for index, ch in enumerate(CHANNELS):
+            cell = ttk.Frame(alert_frame)
+            cell.grid(row=index // 3, column=index % 3, sticky="ew", padx=3, pady=2)
+            ttk.Label(cell, text=f"{ch}:", width=4).pack(side=tk.LEFT)
+            entry = ttk.Entry(cell, textvariable=self.temp_alert_vars[ch], width=7)
+            entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            self.temp_alert_entries[ch] = entry
 
         # ==================== BOTTOM ROW: SYSTEM LOG ====================
         log_frame = ttk.LabelFrame(main_frame, text="System Log", padding=5)
@@ -1800,6 +1833,42 @@ class UnifiedHardwareApp:
         voltage_mv = voltage * 1000
         return voltage_mv * cal["gain"] + cal["offset"]
 
+    def _get_temp_alert_limit(self, ch):
+        """Safely parse the GUI threshold entry for a given channel."""
+        try:
+            text = self.temp_alert_vars[ch].get().strip()
+            if not text:
+                return None
+            val = float(text)
+            return val if math.isfinite(val) else None
+        except (ValueError, tk.TclError):
+            return None
+
+    def check_temperature_alerts(self, daq_temps):
+        """Log warnings when any channel crosses above or returns below its GUI threshold."""
+        for ch, temp_c in zip(CHANNELS, daq_temps):
+            if temp_c is None or math.isnan(temp_c):
+                continue
+
+            limit = self._get_temp_alert_limit(ch)
+            if limit is None:
+                continue
+
+            currently_alerted = self.temp_alert_active[ch]
+
+            if not currently_alerted and temp_c >= limit:
+                self.temp_alert_active[ch] = True
+                self.log(
+                    f"⚠️ TEMP ALERT: CH{ch} reached {temp_c:.1f} °C "
+                    f"(limit: {limit:.1f} °C)!"
+                )
+            elif currently_alerted and temp_c < (limit - TEMP_ALERT_HYSTERESIS_C):
+                self.temp_alert_active[ch] = False
+                self.log(
+                    f"✅ TEMP CLEARED: CH{ch} dropped back to {temp_c:.1f} °C "
+                    f"(limit: {limit:.1f} °C)."
+                )
+
     # ------------------- LOGGING & TEST CONTROL -------------------
     def check_enable_test(self):
         if self.psu or self.actuator or self.daq:
@@ -1826,6 +1895,7 @@ class UnifiedHardwareApp:
         self.pos_data.clear()
         for ch in CHANNELS:
             self.temp_data[ch].clear()
+        self.temp_alert_active = {ch: False for ch in CHANNELS}
             
         self.start_time = time.time()
         
@@ -1987,6 +2057,7 @@ class UnifiedHardwareApp:
                     daq_latency_ms = (time.perf_counter() - t_start_daq) * 1000
                     
                     daq_temps = [self.voltage_to_temperature(ch, v) for ch, v in zip(CHANNELS, daq_voltages)]
+                    self.check_temperature_alerts(daq_temps)
                     temp_str = " | ".join([f"CH{ch}: {t:.1f}°C" for ch, t in zip(CHANNELS, daq_temps)])
                     
                     self.root.after(0, lambda ts=temp_str: self.lbl_daq_temps.config(text=ts))
