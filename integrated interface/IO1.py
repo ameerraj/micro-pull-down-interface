@@ -7,13 +7,14 @@ import threading
 import time
 import csv
 import math
+import bisect
 import re
 from datetime import datetime
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 # ============================================================
-# HARDCODED SAFETY LIMITS & CONFIG 
+# HARDCODED SAFETY LIMITS & CONFIG
 # ============================================================
 HARDWARE_OVP = 10.5         # Safe OVP ceiling for 0-10V 1000A TDK-Lambda GSP
 PSU_BAUD_RATE = 115200
@@ -28,21 +29,42 @@ HANDSHAKE_RESPONSE_SECONDS = 8.0
 EXPECTED_DEVICE_ID = "COM_Port_verbunden_HTMREETZ_R1.33"
 
 # ============================================================
-# DAQ6510 CONSTANTS & CALIBRATION
+# DAQ6510 CONSTANTS & TYPE-C LOOKUP TABLE
 # ============================================================
 CHANNELS = [101, 102, 103, 104, 105]
 CHANNEL_LIST = "(@101:105)"
 NPLC = 1.0
 VISA_TIMEOUT_MS = 5000
 
-# temperature = gain * measured Voltage (mV) + offset 
-TEMPERATURE_CALIBRATION = {
-    101: {"gain": 84.33, "offset": 10.78},
-    102: {"gain": 84.33, "offset": 10.78},
-    103: {"gain": 84.33, "offset": 10.78},
-    104: {"gain": 84.33, "offset": 10.78},
-    105: {"gain": 84.33, "offset": 10.78}, # crucible thermocouple
-}
+TYPE_C_CSV_PATH = "type_c_table (1).csv"
+CJC_TEMP_C = 20.0           # Fixed Cold-Junction Compensation temperature (°C)
+
+
+def load_type_c_table(csv_path):
+    temps = []
+    mvs = []
+    with open(csv_path, mode="r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            temps.append(float(row["temp_C"]))
+            mvs.append(float(row["mV"]))
+    if len(temps) < 2:
+        raise ValueError(f"Lookup table '{csv_path}' is empty or incomplete.")
+    return temps, mvs
+
+
+def _linear_interp_nan(x, xs, ys):
+    """Piecewise linear interpolation returning float('nan') outside table bounds."""
+    if not math.isfinite(x) or x < xs[0] or x > xs[-1]:
+        return float("nan")
+    if x == xs[-1]:
+        return ys[-1]
+    i = bisect.bisect_right(xs, x) - 1
+    dx = xs[i + 1] - xs[i]
+    if dx == 0.0:
+        return ys[i]
+    t = (x - xs[i]) / dx
+    return ys[i] + t * (ys[i + 1] - ys[i])
 
 
 class UnifiedHardwareApp:
@@ -50,21 +72,26 @@ class UnifiedHardwareApp:
         self.root = root
         self.root.title("Advanced Hardware Controller & DAQ")
         self.root.geometry("1400x850")
-        
+
+        # Load Type-C thermocouple lookup table & precompute fixed CJC voltage
+        self.tc_temps, self.tc_mvs = load_type_c_table(TYPE_C_CSV_PATH)
+        self.cjc_temp_c = CJC_TEMP_C
+        self.cjc_voltage_mv = _linear_interp_nan(self.cjc_temp_c, self.tc_temps, self.tc_mvs)
+
         # INDIVIDUAL HARDWARE LOCKS
         self.psu_lock = threading.Lock()
         self.actuator_lock = threading.Lock()
         self.daq_lock = threading.Lock()
-        
+
         # VISA BACKEND FOR USBTMC DAQ6510
         self.rm = pyvisa.ResourceManager()
-        
+
         self.psu = None           # serial.Serial instance (TDK-Lambda GSP)
         self.psu_protocol = "SCPI"
         self.psu_local_mode = False
         self.actuator = None      # serial.Serial instance (Arduino)
         self.daq = None           # pyvisa Resource (Keithley DAQ6510)
-        
+
         self.test_running = False
         self.csv_file = None
         self.csv_writer = None
@@ -113,7 +140,7 @@ class UnifiedHardwareApp:
         self.position_graph_x = []
         self.position_graph_y = []
         self.log_history = []
-        
+
         self.popup_line_speed = None
         self.popup_line_pos = None
 
@@ -138,11 +165,17 @@ class UnifiedHardwareApp:
         self.setup_ui()
         self.bind_shortcuts()
 
+        self.log(
+            f"Loaded Type-C table ({len(self.tc_temps)} rows, "
+            f"{self.tc_mvs[0]:.3f}–{self.tc_mvs[-1]:.3f} mV). "
+            f"Fixed CJC: {self.cjc_temp_c:.1f} °C ({self.cjc_voltage_mv:.3f} mV)."
+        )
+
         self.quintic_target_var.trace_add("write", lambda *_: self._update_quintic_calculate_state())
         self.quintic_unit_var.trace_add("write", lambda *_: self._update_quintic_calculate_state())
         self.quintic_duration_var.trace_add("write", lambda *_: self._update_quintic_calculate_state())
         self.root.after(GRAPH_REFRESH_MS, self._graph_refresh_tick)
-        
+
         # Start unified polling thread
         self.polling_active = True
         self.poll_thread = threading.Thread(target=self.hardware_poll_loop, daemon=True)
@@ -348,7 +381,7 @@ class UnifiedHardwareApp:
         self.btn_daq_conn = ttk.Button(daq_frame, text="Connect DAQ", command=self.connect_daq_thread)
         self.btn_daq_conn.pack(fill=tk.X, pady=5)
 
-        self.lbl_daq_status = ttk.Label(daq_frame, text="Status: Disconnected")
+        self.lbl_daq_status = ttk.Label(daq_frame, text=f"Status: Disconnected | CJC: {self.cjc_temp_c:.1f} °C")
         self.lbl_daq_status.pack(pady=5)
 
         self.lbl_daq_temps = ttk.Label(daq_frame, text="Temps: -- °C", font=("Arial", 11), wraplength=200)
@@ -400,7 +433,7 @@ class UnifiedHardwareApp:
         self.ax_pwr_v.set_xlabel("Time (s)")
         self.ax_pwr_v.set_ylabel("Voltage (V)", color="blue")
         self.ax_pwr_i.set_ylabel("Current (A)", color="red")
-        
+
         self.line_v, = self.ax_pwr_v.plot([], [], 'b-', label="Voltage")
         self.line_i, = self.ax_pwr_i.plot([], [], 'r-', label="Current")
 
@@ -416,7 +449,7 @@ class UnifiedHardwareApp:
         self.ax_temp.set_title("Thermocouples")
         self.ax_temp.set_xlabel("Time (s)")
         self.ax_temp.set_ylabel("Temperature (°C)")
-        
+
         self.line_temps = {}
         for ch in CHANNELS:
             self.line_temps[ch], = self.ax_temp.plot([], [], label=f"CH {ch}")
@@ -443,6 +476,7 @@ class UnifiedHardwareApp:
         self.log_history.append(line)
         if len(self.log_history) > 1000:
             self.log_history = self.log_history[-1000:]
+
         def append():
             self._append_to_text_widget(self.log_text, line)
             if self._popup_exists() and hasattr(self, "popup_log_text"):
@@ -452,7 +486,10 @@ class UnifiedHardwareApp:
     @staticmethod
     def _append_to_text_widget(widget, line):
         try:
-            widget.config(state=tk.NORMAL); widget.insert(tk.END, line); widget.see(tk.END); widget.config(state=tk.DISABLED)
+            widget.config(state=tk.NORMAL)
+            widget.insert(tk.END, line)
+            widget.see(tk.END)
+            widget.config(state=tk.DISABLED)
         except tk.TclError:
             pass
 
@@ -500,7 +537,7 @@ class UnifiedHardwareApp:
         self.btn_psu_conn.config(state=tk.DISABLED)
         self.combo_psu_port.config(state=tk.DISABLED)
         self.log(f"Attempting to connect to PSU on {selected_port} via PySerial...")
-        
+
         threading.Thread(target=self._connect_psu, args=(selected_port,), daemon=True).start()
 
     def _connect_psu(self, port):
@@ -572,7 +609,7 @@ class UnifiedHardwareApp:
 
                 self.psu_local_mode = False
                 self.psu = temp_ser
-            
+
             def update_ui():
                 self.btn_psu_conn.config(text="PSU Connected", state=tk.DISABLED)
                 self.btn_apply.config(state=tk.NORMAL)
@@ -580,7 +617,7 @@ class UnifiedHardwareApp:
                 self.btn_psu_local.config(state=tk.NORMAL)
                 self.check_enable_test()
                 self.log(f"PSU active in REM mode ({self.psu_protocol}). Output enabled at 0V / 0A.")
-            
+
             self.root.after(0, update_ui)
 
         except Exception as e:
@@ -624,7 +661,7 @@ class UnifiedHardwareApp:
                     self.check_psu_Command(self.psu, "OUT 1")
                     self.check_psu_Command(self.psu, f"PV {target_v}")
                     current_setpoint_str = self._psu_query(self.psu, "PC?")
-                
+
             self.psu_current_setpoint = float(current_setpoint_str)
 
             self.psu_target_i = target_i
@@ -632,7 +669,7 @@ class UnifiedHardwareApp:
             self.last_ramp_time = time.time()
             self.ramping_active = True
             self.btn_stop_ramp.config(state=tk.NORMAL)
-            
+
             self.log(f"Starting Current Ramp: {self.psu_current_setpoint}A -> {target_i}A at {ramp_rate_A_min} A/min.")
         except ValueError:
             messagebox.showerror("Input Error", "Please ensure all limits and targets are valid numbers.")
@@ -858,13 +895,13 @@ class UnifiedHardwareApp:
 
         if opposing_motion and self.actuator and self.actuator.is_open:
             self.log(f"Direction inversion requested ({self.motion_state} -> {'UP' if cmd == 'U1' else 'DOWN'}). Executing multi-stage hardware transition...")
-            
+
             # Step A: Send Pause command & explicitly clear local lock flags
             self.send_actuator_command("N")
             self.up_locked_until_pause = False
             self.down_locked_until_pause = False
             self.motion_state = "PAUSED"
-            
+
             # Step B: Hardware settling delay (allow step timers to return to IDLE)
             time.sleep(0.08)
 
@@ -1128,7 +1165,7 @@ class UnifiedHardwareApp:
         self.ax.set_ylabel("Speed (mm/min)")
         self.ax.grid(True, alpha=0.3)
         self.popup_line_speed, = self.ax.plot([], [], 'b-', linewidth=2)
-        
+
         self.quintic_speed_canvas = FigureCanvasTkAgg(self.figure, master=speed_frame)
         self.quintic_speed_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
@@ -1146,7 +1183,7 @@ class UnifiedHardwareApp:
         self.position_ax.set_ylabel("Position (mm)")
         self.position_ax.grid(True, alpha=0.3)
         self.popup_line_pos, = self.position_ax.plot([], [], 'g-', linewidth=2)
-        
+
         self.position_canvas = FigureCanvasTkAgg(self.position_figure, master=position_frame)
         self.position_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
@@ -1157,7 +1194,7 @@ class UnifiedHardwareApp:
         holder.pack(fill=tk.BOTH, expand=True)
 
         self.trajectory_table = ttk.Treeview(holder, columns=("time", "command", "speed"),
-                                              show="headings", height=4)
+                                             show="headings", height=4)
         self.trajectory_table.heading("time", text="Time (s)")
         self.trajectory_table.heading("command", text="Actuator Command")
         self.trajectory_table.heading("speed", text="Effective Speed")
@@ -1440,8 +1477,6 @@ class UnifiedHardwareApp:
                 self.log("Quintic aborted: actuator disconnected.")
                 return
 
-            # Lock the serial port for the ENTIRE startup sequence so 'P' polling
-            # cannot interleave between N, S..., and U1/D1
             with self.actuator_lock:
                 self.actuator.reset_input_buffer()
 
@@ -1476,7 +1511,6 @@ class UnifiedHardwareApp:
                     rx = self.actuator.read(self.actuator.in_waiting).decode("ascii", errors="replace").strip()
                     self.log(f"Quintic Handshake RX after {direction_cmd}: {rx!r}")
 
-            # Sync local GUI state cleanly after the atomic serial handshake
             self.current_commanded_speed_um_min = first_point["effective_um_min"]
             self.up_locked_until_pause = False
             self.down_locked_until_pause = False
@@ -1628,7 +1662,6 @@ class UnifiedHardwareApp:
                     self.position_graph_x.pop(0)
                     self.position_graph_y.pop(0)
 
-                # Efficiently update trace datasets instead of clearing/rebuilding axes
                 self.popup_line_speed.set_data(self.graph_x, self.graph_y)
                 self.ax.relim()
                 self.ax.autoscale_view()
@@ -1711,7 +1744,7 @@ class UnifiedHardwareApp:
         if not selected_port:
             messagebox.showerror("Error", "Please select a VISA port for the DAQ.")
             return
-            
+
         self.btn_daq_conn.config(state=tk.DISABLED)
         self.combo_daq_port.config(state=tk.DISABLED)
         self.lbl_daq_status.config(text="Status: Connecting...")
@@ -1724,15 +1757,15 @@ class UnifiedHardwareApp:
                 self.daq.timeout = VISA_TIMEOUT_MS
                 self.daq.write_termination = "\n"
                 self.daq.read_termination = "\n"
-                
+
                 identification = self.daq.query("*IDN?").strip()
-                
+
             self.log(f"DAQ Connected: {identification}")
             self.configure_daq()
 
             def update_ui():
                 self.btn_daq_conn.config(text="DAQ Connected")
-                self.lbl_daq_status.config(text="Status: Configured")
+                self.lbl_daq_status.config(text=f"Status: Configured | CJC: {self.cjc_temp_c:.1f} °C")
                 self.check_enable_test()
             self.root.after(0, update_ui)
         except Exception as e:
@@ -1759,7 +1792,7 @@ class UnifiedHardwareApp:
             self.daq.write(f":ROUT:SCAN:CRE {CHANNEL_LIST}")
             self.daq.write(":ROUT:SCAN:COUNT:SCAN 1")
             self.daq.query("*OPC?")
-        
+
         errors = self.get_instrument_errors()
         if errors:
             raise RuntimeError("DAQ configuration error(s): " + " | ".join(errors))
@@ -1781,24 +1814,30 @@ class UnifiedHardwareApp:
             self.daq.query("*OPC?")
 
             raw_data = self.daq.query_ascii_values(f':TRAC:DATA? 1, {len(CHANNELS)}, "defbuffer1", READ, REL')
-        
+
         if len(raw_data) != len(CHANNELS) * 2:
             raise RuntimeError(f"Expected {len(CHANNELS) * 2} data points, received {len(raw_data)}")
-        
+
         readings = []
         timestamps = []
         for i in range(0, len(raw_data), 2):
             readings.append(float(raw_data[i]))
-            timestamps.append(float(raw_data[i+1]))
-            
+            timestamps.append(float(raw_data[i + 1]))
+
         return readings, timestamps
 
-    def voltage_to_temperature(self, channel, voltage):
-        cal = TEMPERATURE_CALIBRATION.get(channel)
-        if not cal:
-            return 0.0
-        voltage_mv = voltage * 1000
-        return voltage_mv * cal["gain"] + cal["offset"]
+    def voltage_to_temperature(self, channel, voltage_v):
+        """Convert raw DC voltage (V) to °C using Type-C CSV lookup + fixed CJC in mV.
+        Returns float('nan') if the compensated voltage is outside table bounds.
+        """
+        if voltage_v is None or not math.isfinite(voltage_v):
+            return float("nan")
+        if not math.isfinite(self.cjc_voltage_mv):
+            return float("nan")
+
+        v_meas_mv = voltage_v * 1000.0
+        v_total_mv = v_meas_mv + self.cjc_voltage_mv
+        return _linear_interp_nan(v_total_mv, self.tc_mvs, self.tc_temps)
 
     # ------------------- LOGGING & TEST CONTROL -------------------
     def check_enable_test(self):
@@ -1818,7 +1857,7 @@ class UnifiedHardwareApp:
         self.btn_start_test.config(state=tk.DISABLED)
         self.entry_poll_interval.config(state=tk.DISABLED)
         self.btn_stop_test.config(state=tk.NORMAL)
-        
+
         self.loop_iteration = 0
         self.t_data.clear()
         self.v_data.clear()
@@ -1826,13 +1865,13 @@ class UnifiedHardwareApp:
         self.pos_data.clear()
         for ch in CHANNELS:
             self.temp_data[ch].clear()
-            
+
         self.start_time = time.time()
-        
+
         filename = f"daq_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
         self.csv_file = open(filename, mode='w', newline='')
         self.csv_writer = csv.writer(self.csv_file)
-        
+
         headers = [
             "PC_Timestamp", "PC_Elapsed_s",
             "PSU_Voltage_V", "PSU_Current_A",
@@ -1841,7 +1880,7 @@ class UnifiedHardwareApp:
         ]
         for ch in CHANNELS:
             headers.extend([f"CH{ch}_Voltage_V", f"CH{ch}_Temp_C", f"CH{ch}_HW_Time_s"])
-            
+
         self.csv_writer.writerow(headers)
         self.log(f"Started synchronized logging to {filename} (Interval: {self.poll_interval}s)")
 
@@ -1900,7 +1939,7 @@ class UnifiedHardwareApp:
         self.line_v.set_data(self.t_data, self.v_data)
         self.line_i.set_data(self.t_data, self.i_data)
         self.line_pos.set_data(self.t_data, self.pos_data)
-        
+
         for ch in CHANNELS:
             self.line_temps[ch].set_data(self.t_data, self.temp_data[ch])
             self.line_temps[ch].set_visible(self.temp_channel_visible[ch].get())
@@ -1909,7 +1948,7 @@ class UnifiedHardwareApp:
         self.ax_pwr_v.autoscale_view()
         self.ax_pwr_i.relim()
         self.ax_pwr_i.autoscale_view()
-        
+
         self.ax_pos.relim()
         self.ax_pos.autoscale_view()
 
@@ -1925,7 +1964,7 @@ class UnifiedHardwareApp:
 
             current_time_str = datetime.now().isoformat()
             elapsed = loop_start - self.start_time if (self.test_running and self.start_time) else 0.0
-            
+
             v_meas, i_meas, pos_mm, act_time_ms = None, None, None, None
             psu_latency_ms, act_latency_ms, daq_latency_ms = None, None, None
             daq_voltages = [None] * len(CHANNELS)
@@ -1936,7 +1975,7 @@ class UnifiedHardwareApp:
             if self.psu and self.psu.is_open and not self.psu_local_mode:
                 try:
                     t_start_psu = time.perf_counter()
-                    
+
                     with self.psu_lock:
                         if self.psu_protocol == "SCPI":
                             v_str = self._psu_query(self.psu, "MEAS:VOLT?", wait_s=0.05)
@@ -1947,9 +1986,9 @@ class UnifiedHardwareApp:
 
                         v_meas = float(v_str)
                         i_meas = float(i_str)
-                    
+
                     psu_latency_ms = (time.perf_counter() - t_start_psu) * 1000
-                    
+
                     self.root.after(0, lambda v=v_meas, i=i_meas: [
                         self.lbl_v_meas.config(text=f"Meas V: {v:.3f} V"),
                         self.lbl_i_meas.config(text=f"Meas I: {i:.3f} A")
@@ -1985,10 +2024,13 @@ class UnifiedHardwareApp:
                     t_start_daq = time.perf_counter()
                     daq_voltages, daq_times = self.read_all_channels()
                     daq_latency_ms = (time.perf_counter() - t_start_daq) * 1000
-                    
+
                     daq_temps = [self.voltage_to_temperature(ch, v) for ch, v in zip(CHANNELS, daq_voltages)]
-                    temp_str = " | ".join([f"CH{ch}: {t:.1f}°C" for ch, t in zip(CHANNELS, daq_temps)])
-                    
+                    temp_str = " | ".join([
+                        f"CH{ch}: {t:.1f}°C" if math.isfinite(t) else f"CH{ch}: NaN"
+                        for ch, t in zip(CHANNELS, daq_temps)
+                    ])
+
                     self.root.after(0, lambda ts=temp_str: self.lbl_daq_temps.config(text=ts))
                 except Exception:
                     pass
@@ -2007,14 +2049,20 @@ class UnifiedHardwareApp:
                         round(act_latency_ms, 2) if act_latency_ms is not None else "",
                         round(daq_latency_ms, 2) if daq_latency_ms is not None else ""
                     ]
-                    
+
                     for v, t, hw_time in zip(daq_voltages, daq_temps, daq_times):
+                        if t is None:
+                            t_out = ""
+                        elif math.isnan(t):
+                            t_out = "NaN"
+                        else:
+                            t_out = f"{t:.2f}"
                         row.extend([
                             v if v is not None else "",
-                            t if t is not None else "",
+                            t_out,
                             hw_time if hw_time is not None else ""
                         ])
-                    
+
                     self.csv_writer.writerow(row)
                     self.csv_file.flush()
 
@@ -2022,7 +2070,7 @@ class UnifiedHardwareApp:
                 self.v_data.append(v_meas if v_meas is not None else float('nan'))
                 self.i_data.append(i_meas if i_meas is not None else float('nan'))
                 self.pos_data.append(pos_mm if pos_mm is not None else float('nan'))
-                
+
                 for i, ch in enumerate(CHANNELS):
                     self.temp_data[ch].append(daq_temps[i] if daq_temps[i] is not None else float('nan'))
 
@@ -2045,7 +2093,7 @@ class UnifiedHardwareApp:
         self.quintic_stop_event.set()
         if self.test_running:
             self.stop_test()
-        
+
         with self.psu_lock:
             if self.psu and self.psu.is_open:
                 try:
@@ -2062,7 +2110,7 @@ class UnifiedHardwareApp:
                 except Exception:
                     pass
                 self.psu = None
-            
+
         with self.actuator_lock:
             if self.actuator and self.actuator.is_open:
                 try:
@@ -2079,7 +2127,7 @@ class UnifiedHardwareApp:
                     self.daq.close()
                 except Exception:
                     pass
-            
+
         self.root.destroy()
 
 
