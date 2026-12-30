@@ -36,7 +36,9 @@ CHANNEL_LIST = "(@101:105)"
 NPLC = 1.0
 VISA_TIMEOUT_MS = 5000
 
-TYPE_C_CSV_PATH = "type_c_table (1).csv"
+
+
+TYPE_C_CSV_PATH = Path(__file__).resolve().parent / "type_c_table.csv"
 CJC_TEMP_C = 20.0           # Fixed Cold-Junction Compensation temperature (°C)
 
 
